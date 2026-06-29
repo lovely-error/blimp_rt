@@ -119,23 +119,23 @@ impl RtRef {
 	/// the completion of the submited task.
 	pub fn submit_for_completion<F>(&self, task: F) where F: Future<Output = ()> + 'static {
 		check_layout_for_frame::<F>();
-		fn mk_poll_fun<F>(_:&F) -> OpaquePollFun where F:Future<Output = ()> {
-			unsafe { transmute(F::poll as *mut ()) }
+		fn mk_thread_resuming_task<F:Future<Output = ()>>(
+			task: F,
+			thread_resume_token: *const AtomicU32,
+		) -> InlineTask<F> {
+			InlineTask(
+				TaskHeader {
+					resume_token_ptr: thread_resume_token,
+					offset_to_frame: offset_of!(InlineTask<F>, 1) as _,
+					resume_type: ThreadResumeType::OnAccept,
+					task_size: size_of::<InlineTask<F>>() as _,
+					poll_fun: mk_poll_fun::<F>()
+				},
+				task
+			)
 		}
-		let poll_fun = mk_poll_fun(&task);
-		let resume_val = AtomicU32::new(0);
-		let mut fu = InlineTask(
-			TaskHeader { 
-				resume_token_ptr: &resume_val,
-				offset_to_frame: 0,
-				resume_type: ThreadResumeType::OnAccept,
-				task_size: 0,
-				poll_fun
-			},
-			task
-		);
-		fu.0.task_size = size_of_val(&fu) as _;
-		fu.0.offset_to_frame = (((&raw const fu.1) as usize) - ((&raw const fu) as usize)) as u16;
+		let thread_resume_token = AtomicU32::new(0);
+		let fu = mk_thread_resuming_task(task, &thread_resume_token);
 		let mut fu = ManualDrop::new(fu);
 		let msg = MsgItem::mk_from(&mut fu, MsgType::TaskFromThread);
 		let sh = self.inner();
@@ -149,7 +149,7 @@ impl RtRef {
 		loop {
 			// its okay to spin on this cause its likely
 			// that thread adoption will happen rather sooner
-			let val = resume_val.load(Ordering::Acquire);
+			let val = thread_resume_token.load(Ordering::Acquire);
 			if val == u32::MAX { break }
 			core::hint::spin_loop();
 		}
