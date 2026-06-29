@@ -1364,12 +1364,12 @@ pub fn launch_deferred<F, R>(task: F) -> impl Future<Output=AsyncBox<R>> where F
 #[test]
 fn basic() {
 	static SH_VAL: AtomicU32 = AtomicU32::new(0);
-	const MAX: u32 = 1024*1024*4;
-	// let conf = RtConfig::mk_for_machine_with_abundant_resources();
-	let conf = RtConfig {
-		thread_limit: ThreadLimit::Unbounded,
-		memory_consumption_mode: MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(1))
-	};
+	const MAX: u32 = 1024*1024*8;
+	let conf = RtConfig::mk_for_machine_with_abundant_resources();
+	// let conf = RtConfig {
+	// 	thread_limit: ThreadLimit::Unbounded,
+	// 	memory_consumption_mode: MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(1))
+	// };
 	let rt = mk_configured_runtime(conf).unwrap();
 	async fn _test() {
 		for _ in 0 .. MAX {
