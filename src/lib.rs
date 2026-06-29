@@ -11,11 +11,7 @@
 mod root_allocator;
 mod commons;
 mod rt;
-// mod shared_pages;
-// mod page_pool;
 mod page_store;
-// mod futuristic;
-// mod test;
 
 pub use rt::{
 	RtRef, RtCreationFailure,

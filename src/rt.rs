@@ -760,7 +760,7 @@ impl TaskSet {
 		return true
 	}
 	/// this attempts to put the task at the end of the last block
-	/// and returns with false if it has failed to do so
+	/// and returns false if it has failed to do so
 	fn try_adopt_one_fast(
 		&self,
 		task_ptr:*mut TaskHeader,
@@ -1040,8 +1040,6 @@ fn worker_routine(
 					if got_adopted {
 						let mtd = unsafe{&*ptr.cast::<TaskHeader>()};
 						if matches!(mtd.resume_type, ThreadResumeType::OnAccept) {
-							// it doesnt need to be sc, cus doing memcopy requires that local stores A dont pass this
-							// which means that loads cant pass this either cus theyre dependent on A
 							unsafe { (&*mtd.resume_token_ptr).store(u32::MAX, Ordering::Release) };
 						}
 						worker.msg_sink.drop();
