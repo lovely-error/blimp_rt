@@ -408,6 +408,18 @@ impl Worker {
 		
 		return None
 	}
+	fn broadcast_need_memory(&self) {
+		let workers = unsafe { (&*self.shared_data).workers_slice() };
+		'this:for other_worker in workers {
+			if (self as *const Worker).addr() == (&raw const *other_worker).addr() { 
+				// dont send this msg to self
+				continue 'this 
+			}
+			let worker_ptr = (self as *const Worker).cast_mut();
+			let msg = MsgItem::mk_from(worker_ptr, MsgType::NeedMem);
+			let _ = other_worker.msg_sink.try_send(msg);
+		}
+	}
 }
 
 impl PageSource for Worker {
@@ -530,7 +542,7 @@ struct MsgSink {
 }
 impl MsgSink {
 	const NOTHING: usize = 0;
-	const CLOBBER: usize = usize::MAX;
+	const TERMINATED: usize = usize::MAX;
 	const MEM_NEEDED: usize = usize::MAX;
 	const MEM_NOT_NEEDED: usize = usize::MAX-1;
 	fn mk_empty() -> Self {
@@ -567,12 +579,12 @@ impl MsgSink {
 	#[must_use]
 	fn try_close(&self) -> bool {
 		let outcome = self.msgs.compare_exchange(
-			Self::NOTHING, Self::CLOBBER, Ordering::Relaxed, Ordering::Relaxed);
+			Self::NOTHING, Self::TERMINATED, Ordering::Relaxed, Ordering::Relaxed);
 		outcome.is_ok()
 	}
 	#[must_use]
 	fn is_closed(&self) -> bool {
-		self.msgs.load(Ordering::Relaxed) == Self::CLOBBER
+		self.msgs.load(Ordering::Relaxed) == Self::TERMINATED
 	}
 	fn ping(&self) {
 		let ptr = &raw const self.msgs;
@@ -617,10 +629,9 @@ fn futex_wait(addr:*const (), expected: u32) {
 fn futex_wake(addr:*const ()) {
 	unsafe {
 		libc::syscall(
-			libc::SYS_futex, 
+			libc::SYS_futex,
 			addr,
-			libc::FUTEX_PRIVATE_FLAG |
-			libc::FUTEX_WAKE,
+			libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_WAKE,
 			1,
 			0,
 			0,
@@ -1026,65 +1037,16 @@ fn worker_routine(
 ) {
 	let mut fut_ctx = ContextBuilder::from_waker(&Waker::noop()).ext(unsafe{&mut*worker_ptr}).build();
 	let worker = unsafe{Pin::new_unchecked(&mut*worker_ptr)};
-	let shared = unsafe {&*worker.shared_data};
-	// be careful with ordering of blocks.
-	// the ordering matters rather logically than functionally
 	'main:loop {
-		// lets see what messages other worker has sent us
-		if let Some(msg) = worker.msg_sink.peek() {
-			let (ptr, ty) = msg.unpack();
-			match ty {
-				MsgType::TaskFromThread => {
-					// external thread (not a worker!) sent us some work!
-					let got_adopted = worker.try_adopt_task(ptr.cast());
-					if got_adopted {
-						let mtd = unsafe{&*ptr.cast::<TaskHeader>()};
-						if matches!(mtd.resume_type, ThreadResumeType::OnAccept) {
-							unsafe { (&*mtd.resume_token_ptr).store(u32::MAX, Ordering::Release) };
-						}
-						worker.msg_sink.drop();
-					} else {
-						// if it gotnt adopted then we ran out of mem
-						worker.msg_sink.mark_needs_mem();
-					}
-				},
-				MsgType::PageWithTasks => {
-					// some busy worker sent us tasks to do!
-					worker.task_set.append_page(ptr.cast());
-					worker.msg_sink.drop();
-				},
-				MsgType::NeedMem => {
-					// some worker asks for memory
-					if let Some((page, detach)) = worker.free_pages.try_get() {
-						let dst = unsafe{&mut*ptr.cast::<Worker>()};
-						let ok = dst.msg_sink.try_send_mem(page);
-						if ok { detach() }
-					}
-					worker.msg_sink.drop();
-				}
-			}
-		}
+		handle_any_messages(unsafe { &*worker_ptr });
 		let task_page = match worker.task_set.peek_first() {
 			Some(ptr) => ptr,
 			None => {
 				// our task set is empty!
 				cold_path();
-				let no_external_refs = shared.ref_count.load(Ordering::Relaxed) == 0;
-				if no_external_refs {
-					// there are no external users of the runtime
-					let closed = worker.msg_sink.try_close();
-					if closed {
-						// and we have no pending messages.
-						// this concludes the routine
-						return
-					}
-				} else {
-					// there are users still! 
-					// but we dont have work to do.
-					// lets hibernate!
-					worker.msg_sink.await_msg();
-				}
-				continue 'main;
+				let terminate = resolve_case_of_no_work(unsafe { &*worker_ptr });
+				if terminate { return }
+				else { continue 'main }
 			},
 		};
 		// we gotta handle our work
@@ -1098,6 +1060,69 @@ fn worker_routine(
 			try_share_work(worker_ptr);
 		}
 		continue 'main;
+	}
+}
+
+fn resolve_case_of_no_work(
+	worker: &Worker
+) -> bool {
+	let shared = unsafe { &*worker.shared_data };
+	let no_external_refs = shared.ref_count.load(Ordering::Relaxed) == 0;
+	if no_external_refs {
+		// there are no external users of the runtime
+		let closed = worker.msg_sink.try_close();
+		if closed {
+			// and we have no pending messages.
+			// this concludes the routine
+			return true
+		} else {
+			// we still should finish remaining work that is internal to the runtime
+			return false
+		}
+	} else {
+		// there are users still!
+		// but we dont have work to do.
+		// lets hibernate!
+		worker.msg_sink.await_msg();
+		return false;
+	}
+}
+
+fn handle_any_messages(
+	 worker: &Worker
+) {
+	let Some(msg) = worker.msg_sink.peek() else { return };
+	let (ptr, ty) = msg.unpack();
+	match ty {
+		MsgType::TaskFromThread => {
+			// external thread (not a worker!) sent us a task!
+			let got_adopted = worker.try_adopt_task(ptr.cast());
+			if got_adopted {
+				let mtd = unsafe{&*ptr.cast::<TaskHeader>()};
+				if matches!(mtd.resume_type, ThreadResumeType::OnAccept) {
+					unsafe { (&*mtd.resume_token_ptr).store(u32::MAX, Ordering::Release) };
+				}
+				worker.msg_sink.drop();
+			} else {
+				// if it gotnt adopted then we ran out of mem
+				worker.msg_sink.mark_needs_mem();
+				worker.broadcast_need_memory();
+			}
+		},
+		MsgType::PageWithTasks => {
+			// some busy worker sent us tasks to do!
+			worker.task_set.append_page(ptr.cast());
+			worker.msg_sink.drop();
+		},
+		MsgType::NeedMem => {
+			// some worker asks for memory
+			if let Some((page, detach)) = worker.free_pages.try_get() {
+				let dst = unsafe{&mut*ptr.cast::<Worker>()};
+				let ok = dst.msg_sink.try_send_mem(page);
+				if ok { detach() }
+			}
+			worker.msg_sink.drop();
+		}
 	}
 }
 
@@ -1123,7 +1148,7 @@ fn try_share_work(
 		let page = match orphan_page.take() {
 			Some(prior) => prior,
 			None => {
-				// lets try to detach page from out taskset
+				// lets try to detach page from our taskset
 				match task_set.try_detach_page() {
 					Some(page) => page,
 					None => {
@@ -1217,16 +1242,7 @@ pub fn launch_detached<F>(
 		if !ok {
 			// this can only fail if we have no memory
 			ctx.msg_sink.mark_needs_mem();
-			let worker_ptr = ctx as *mut Worker;
-			let workers = unsafe { (&*ctx.shared_data).workers_slice() };
-			'this:for other_worker in workers {
-				if worker_ptr.addr() == (&raw const *other_worker).addr() { 
-					// dont send this msg to self
-					continue 'this 
-				}
-				let msg = MsgItem::mk_from(worker_ptr, MsgType::NeedMem);
-				let _ = other_worker.msg_sink.try_send(msg);
-			}
+			ctx.broadcast_need_memory();
 			return Poll::Pending
 		}
 		return Poll::Ready(())
