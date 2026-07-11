@@ -13,6 +13,7 @@ mod root_allocator;
 mod commons;
 mod rt;
 mod page_store;
+pub mod uring;
 
 pub use rt::{
 	RtRef, RtCreationFailure,
@@ -22,5 +23,8 @@ pub use rt::{
 	launch_detached,
 	check_memory_pressure,
 	yield_now,
-	launch_deferred
+	launch_deferred,
+	async_read,
+	async_write,
+	async_accept,
 };

@@ -1,30 +1,30 @@
 pub macro static_assert {
-    ($cond:expr) => {
-        if !$cond {
-            panic!(concat!(
-                "WELP! ",
-                "(",
-                stringify!($cond),
-                ") = FALSE",
-                " @ ",
-                file!(), ":",
-                line!(), ":",
-                column!()
-            ));
-        }
-    },
-    ($cond:expr, $msg:literal) => {
-        if !$cond {
-            panic!(concat!(
-                $msg,
-                " @ ",
-                file!(), ":",
-                line!(), ":",
-                column!()
-            ));
-        }
-    },
-    (@ $cond:expr) => {
+	($cond:expr) => {
+		if !$cond {
+			panic!(concat!(
+				"WELP! ",
+				"(",
+				stringify!($cond),
+				") = FALSE",
+				" @ ",
+				file!(), ":",
+				line!(), ":",
+				column!()
+			));
+		}
+	},
+	($cond:expr, $msg:literal) => {
+		if !$cond {
+			panic!(concat!(
+				$msg,
+				" @ ",
+				file!(), ":",
+				line!(), ":",
+				column!()
+			));
+		}
+	},
+	(@ $cond:expr) => {
 		const _ : () = const {
 			if !$cond {
 				panic!(concat!(
@@ -56,5 +56,5 @@ pub macro static_assert {
 }
 
 pub trait PageSource {
-	fn try_get_page(&self) -> Option<*mut ()>;
+    fn try_get_page(&self) -> Option<*mut ()>;
 }

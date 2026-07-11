@@ -9,7 +9,7 @@ pub struct RootAllocator(UnsafeCell<RootAllocatorInner>);
 #[repr(C)]
 #[repr(align(64))]
 struct RootAllocatorInner {
-	hyperblock_start_addr: *mut (),
+	hyperblock_ptr: *mut (),
 	subblock_index: AtomicU32,
 	hyperblock_bytesize: u32,
 	slab_bytesize: u32,
@@ -49,13 +49,13 @@ pub fn try_mk_block_source(
 		None => return None,
 	};
 	Some(RootAllocator(UnsafeCell::new(RootAllocatorInner {
-		hyperblock_start_addr: init_hyper,
+		hyperblock_ptr: init_hyper,
 		subblock_index: AtomicU32::new(0),
 		hyperblock_bytesize,
 		slab_bytesize: subblock_bytesize,
 		slab_alignment: align,
 		slab_index_limit: block_count,
-		hypers_taken_count: AtomicU32::new(0),
+		hypers_taken_count: AtomicU32::new(1),
 		hyperblock_max_count
 	})))
 }
@@ -77,16 +77,6 @@ fn alloc_hyper(layout: Layout) -> Option<*mut ()> {
 /// its okay to spin on this
 pub fn try_get_block(source:&RootAllocator) -> Option<*mut ()> {
 	let inner = unsafe { &mut*source.0.get() };
-	let got_alloc_limit = inner.hyperblock_max_count != 0;
-	if got_alloc_limit {
-		let current_hyper_count = inner.hypers_taken_count.load(Ordering::Relaxed);
-		if current_hyper_count >= inner.hyperblock_max_count {
-			// have have exhausted the resource.
-			// cap the count so that we dont runaway to overflow
-			inner.hypers_taken_count.store(inner.hyperblock_max_count, Ordering::Relaxed);
-			return None
-		}
-	}
 	let old = inner.subblock_index.fetch_add(1 << 1, Ordering::AcqRel);
 	let is_locked = old & 1 != 0;
 	if is_locked { 
@@ -106,6 +96,15 @@ pub fn try_get_block(source:&RootAllocator) -> Option<*mut ()> {
 		}
 		// weve just locked this for refill.
 		// so lets try to refill!
+		let got_alloc_limit = inner.hyperblock_max_count != 0;
+		if got_alloc_limit {
+			let current_hyper_count = inner.hypers_taken_count.load(Ordering::Relaxed);
+			if current_hyper_count >= inner.hyperblock_max_count {
+				let guaranteed_overrun = inner.slab_index_limit << 1;
+				inner.subblock_index.store(guaranteed_overrun, Ordering::Relaxed);
+				return None;
+			}
+		}
 		let new_hyper = alloc_hyper(
 			unsafe { Layout::from_size_align_unchecked(
 								inner.hyperblock_bytesize as usize, 
@@ -120,12 +119,12 @@ pub fn try_get_block(source:&RootAllocator) -> Option<*mut ()> {
 				// this guarantees that even in oom,
 				// callers of this routine can spin on it as
 				// long as they want without disruption
-				let guaranteed_overrun = inner.slab_index_limit;
+				let guaranteed_overrun = inner.slab_index_limit << 1;
 				inner.subblock_index.store(guaranteed_overrun, Ordering::Relaxed);
 				return None
 			},
 		};
-		inner.hyperblock_start_addr = hb;
+		inner.hyperblock_ptr = hb;
 		// we reserve first slab for ourselves
 		inner.subblock_index.store(1 << 1, Ordering::Release);
 		// bump limit counter
@@ -133,7 +132,7 @@ pub fn try_get_block(source:&RootAllocator) -> Option<*mut ()> {
 		return Some(hb)
 	}
 	let offset_to_new_slab = (free_slab_index as usize) * (inner.slab_bytesize as usize);
-	let hb_start = inner.hyperblock_start_addr as usize;
+	let hb_start = inner.hyperblock_ptr as usize;
 	let fresh_block_addr = hb_start + offset_to_new_slab;
 	// fresh_block_addr points to a valid unonwned memory location
 	return Some(fresh_block_addr as *mut _)
