@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Surface the full backtrace when a worker thread dies.
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: build & test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the nightly and requests the musl target, so rustup
+      # provisions everything on first use. .cargo/config.toml targets musl for every
+      # invocation; musl binaries run natively on the runner.
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+
+      # The runtime is io_uring-only; if the kernel or seccomp policy blocks io_uring_setup
+      # every test fails for one reason, so check it up front rather than reading it out of
+      # a wall of failures.
+      - name: Check io_uring availability
+        run: |
+          echo "kernel: $(uname -r)"
+          cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo "io_uring_disabled: not present (io_uring permitted)"
+
+      - name: Build
+        run: cargo build --all-targets
+
+      - name: Unit tests
+        run: cargo test --lib
+
+      # Spins up a 1000-client echo server; slower and more environment-sensitive than the
+      # unit tests, so it gets its own step and a hard timeout.
+      - name: Integration tests
+        run: cargo test --test io_stress
+        timeout-minutes: 10
+
+  lint:
+    name: clippy & fmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-lint-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+
+      # Not gating yet. The crate still has clippy::mut_from_ref on the UnsafeCell
+      # accessors (worker-owned data reached through &self) plus a tail of style warnings.
+      # Remove continue-on-error once those are resolved, so regressions start failing CI.
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        continue-on-error: true
+
+      # Also informational: the tree uses hard tabs and has never been rustfmt'd, so
+      # enabling this as a gate would rewrite every file in one commit.
+      - name: Format check
+        run: cargo fmt --check
+        continue-on-error: true

@@ -1,15 +1,20 @@
 use core::mem::MaybeUninit;
 use core::cell::UnsafeCell;
 use crate::commons::static_assert;
+use crate::root_allocator::BLOCK_SIZE;
 use core::ptr::null_mut;
 
+// A free page is one block from the root allocator, so its size and alignment must match
+// BLOCK_SIZE exactly. `repr(align)` needs a literal, so the 4096 below cannot be written
+// in terms of the constant -- the static_asserts are what keep the two in step.
 #[repr(C)]
 #[repr(align(4096))]
 pub struct FreePage {
 	pub next_page: *mut FreePage,
-	_filler: MaybeUninit<[u8; 4096-size_of::<*mut FreePage>()]>
+	_padding: MaybeUninit<[u8; BLOCK_SIZE - size_of::<*mut FreePage>()]>
 }
-static_assert!(@ size_of::<FreePage>() == 4096, "Invalid page size");
+static_assert!(@ size_of::<FreePage>() == BLOCK_SIZE, "FreePage must be exactly one block");
+static_assert!(@ align_of::<FreePage>() == BLOCK_SIZE, "FreePage must be block-aligned");
 
 pub struct PageBank(UnsafeCell<PageBankInner>);
 struct PageBankInner {

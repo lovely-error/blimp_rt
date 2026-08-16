@@ -1,0 +1,11 @@
+/target
+
+# profiling / debugger artifacts
+.gdb_history
+perf.data*
+gecko_profile.json
+*.perf
+
+# agent tooling scratch
+.crush/
+.agents/

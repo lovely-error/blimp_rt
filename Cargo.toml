@@ -2,10 +2,33 @@
 name = "blimp_rt"
 version = "0.1.0"
 edition = "2024"
+description = "A page-granularity async runtime for Linux built on io_uring, optimised for abundant-work loads"
+repository = "https://github.com/lovely-error/blimp_rt"
+readme = "README.md"
+# TODO: pick a license before publishing — crates.io requires `license` or `license-file`.
+
+[workspace]
+# tokio_cmp is a standalone comparison benchmark, not part of this crate's build.
+exclude = ["tokio_cmp"]
 
 [dependencies]
-libc = { version = "*" }
+libc = "0.2"
 
+[dev-dependencies]
+# Integration tests get their own crate graph, so tests/ needs its own libc.
+libc = "0.2"
+
+[profile.release]
+# Worker threads are raw pthread_create with an extern "C" entry point, and the io_uring
+# futures hold an interior pointer into the task frame until completion. Unwinding
+# through an await point would drop those futures mid-flight.
+#
+# NOTE: this only applies when building blimp_rt itself. Cargo ignores profile settings
+# from dependencies -- only the root package's profile is used -- so a downstream crate
+# that depends on blimp_rt still gets panic=unwind unless it sets this itself. The Drop
+# guard on UringOp is what actually protects those builds; this setting is belt-and-braces
+# for our own tests and benches.
+panic = "abort"
 
 [profile.release-with-debug]
 inherits = "release"

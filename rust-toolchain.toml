@@ -1,0 +1,6 @@
+[toolchain]
+# blimp_rt is nightly-only: src/lib.rs enables 9 unstable features.
+# Pinned so a nightly bump can't silently break the build.
+channel = "nightly-2026-06-25"
+components = ["rustfmt", "clippy", "rust-src", "miri"]
+targets = ["x86_64-unknown-linux-musl"]

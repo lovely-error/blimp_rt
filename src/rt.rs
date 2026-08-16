@@ -1,6 +1,6 @@
 use crate::commons::{PageSource, static_assert};
 use crate::page_store::{FreePage, PageBank};
-use crate::root_allocator::{RootAllocator, try_get_block, try_mk_block_source};
+use crate::root_allocator::{BLOCK_SIZE, BlockRequest, HYPERBLOCK_SIZE, RootAllocator};
 use core::cell::UnsafeCell;
 use core::fmt::Debug;
 use core::hint::{cold_path, unlikely};
@@ -8,7 +8,7 @@ use core::mem::{ManuallyDrop as ManualDrop, MaybeUninit, forget, offset_of, tran
 use core::ops::{Coroutine, CoroutineState};
 use core::pin::Pin;
 use core::ptr::{copy_nonoverlapping, null_mut};
-use core::sync::atomic::{AtomicU32, AtomicUsize, AtomicU64, AtomicPtr, Ordering, fence};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, AtomicU64, AtomicPtr, Ordering, fence};
 use core::task::{Context, ContextBuilder, Poll, Waker};
 use libc;
 use std::alloc::Layout;
@@ -219,21 +219,35 @@ impl RtConfig {
 	}
 }
 
-pub fn mk_configured_runtime(config: RtConfig) -> Result<RtRef, RtCreationFailure> {
-	let bc = match config.memory_consumption_mode {
-		MemoryConsumptionMode::Unbounded => 0,
-		MemoryConsumptionMode::Limited(mode) => match mode {
-			MemoryConsumptionLimit::GiB(n) => {
-				assert!(n > 0);
-				n * 1024 * 1024 * 1024 / (1 * 1024 * 1024)
-			}
-			MemoryConsumptionLimit::MiB(n) => {
-				assert!(n > 0);
-				n * 1024 * 1024 / (1 * 1024 * 1024)
-			}
-		},
+/// Converts a configured memory limit into a hyperblock count for the root allocator.
+///
+/// Returns 0 for "unbounded", which is the sentinel `try_mk_block_source` expects.
+fn hyperblock_quota_from(mode: MemoryConsumptionMode) -> u32 {
+	// Computed in u64: `n * 1024 * 1024 * 1024` overflows u32 at n == 4, and since 0 is
+	// the "unbounded" sentinel that used to turn GiB(4) into "no limit at all".
+	let bytes: u64 = match mode {
+		MemoryConsumptionMode::Unbounded => return 0,
+		MemoryConsumptionMode::Limited(MemoryConsumptionLimit::GiB(n)) => {
+			assert!(n > 0, "memory limit must be non-zero");
+			n as u64 * 1024 * 1024 * 1024
+		}
+		MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(n)) => {
+			assert!(n > 0, "memory limit must be non-zero");
+			n as u64 * 1024 * 1024
+		}
 	};
-	let bs = match try_mk_block_source(2 * 1024 * 1024, 4096, 4096, bc) {
+	// Round up: a limit smaller than one hyperblock still permits one, since the runtime
+	// cannot start with zero memory. Dividing by the allocator's own constant is what
+	// keeps this honest -- a second literal here is how the limit silently came to admit
+	// twice what was asked for.
+	let hypers = bytes.div_ceil(HYPERBLOCK_SIZE as u64).max(1);
+	// Saturate rather than wrap. A limit this large is unbounded in practice.
+	u32::try_from(hypers).unwrap_or(u32::MAX)
+}
+
+pub fn mk_configured_runtime(config: RtConfig) -> Result<RtRef, RtCreationFailure> {
+	let bc = hyperblock_quota_from(config.memory_consumption_mode);
+	let bs = match RootAllocator::new(bc) {
 		Some(k) => k,
 		None => return Err(RtCreationFailure::NotEnoughMemory),
 	};
@@ -248,7 +262,12 @@ pub fn mk_configured_runtime(config: RtConfig) -> Result<RtRef, RtCreationFailur
 	let mut allocation_size = size_of::<Shared>();
 	allocation_size = allocation_size.next_multiple_of(align_of::<Worker>());
 	allocation_size += size_of::<Worker>() * required_core_count;
+	// SAFETY: 4096 is a valid power-of-two alignment and `allocation_size` is a non-zero
+	// multiple of it by construction above.
 	let rt_alloc_addr = unsafe { libc::aligned_alloc(4096, allocation_size) };
+	if rt_alloc_addr.is_null() {
+		return Err(RtCreationFailure::NotEnoughMemory);
+	}
 	let share_ptr = rt_alloc_addr.cast::<Shared>();
 	let worker_array_start = rt_alloc_addr
 		.map_addr(|i| (i + size_of::<Shared>()).next_multiple_of(align_of::<Worker>()))
@@ -267,8 +286,11 @@ pub fn mk_configured_runtime(config: RtConfig) -> Result<RtRef, RtCreationFailur
 	let mut ws_ptr = worker_array_start;
 	let end_ptr = unsafe { rt_alloc_addr.byte_add(allocation_size) };
 	let mut thread_creation_failed = false;
-	let mut ix = 0;
 	let mut wsr_inited = 0;
+	// Threads that exist and are joinable. This can exceed `ix`: a worker whose
+	// `bind_to_core` fails returns from `worker_start_fun` on its own, but it still has
+	// to be joined to be reaped.
+	let mut threads_created = 0usize;
 	let thread_limit = match config.thread_limit {
 		ThreadLimit::Unbounded => u32::MAX,
 		ThreadLimit::Limited(n) => {
@@ -290,7 +312,7 @@ pub fn mk_configured_runtime(config: RtConfig) -> Result<RtRef, RtCreationFailur
 		};
 		let w = Worker::new(ws_ptr, share_ptr, ws_ptr, core_ix);
 		match w {
-			Ok(_) => (),
+			Ok(_) => threads_created += 1,
 			Err(_) => {
 				thread_creation_failed = true;
 				break;
@@ -304,23 +326,35 @@ pub fn mk_configured_runtime(config: RtConfig) -> Result<RtRef, RtCreationFailur
 		unsafe {
 			ws_ptr = ws_ptr.add(1);
 		}
-		ix += 1;
 		wsr_inited += 1;
 		if wsr_inited == thread_limit {
 			break;
 		}
 	}
 	if unlikely(thread_creation_failed) {
-		let mut ix2 = 0;
-		loop {
-			if ix2 == ix {
-				break;
-			}
+		cold_path();
+		// Cooperative shutdown. The previous code signalled SIGKILL here, but SIGKILL is
+		// process-directed no matter which thread it names -- it terminated the caller's
+		// process instead of returning this error.
+		//
+		// Workers leave `worker_routine` on their own once they observe that the runtime
+		// has no external references and they have no work left, so drop the reference
+		// count and then wake anyone parked in the ring so they can notice.
+		unsafe { (&*share_ptr).ref_count.store(0, Ordering::Release) };
+		for ix2 in 0..threads_created {
 			unsafe {
-				let ptr = worker_array_start.add(ix2).as_mut_unchecked();
-				libc::pthread_kill(ptr.thread, libc::SIGKILL);
+				let w = &*worker_array_start.add(ix2);
+				let val: u64 = 1;
+				let _ = libc::write(w.wake_fd, &raw const val as _, 8);
 			}
-			ix2 += 1;
+		}
+		// Join before freeing: the workers live inside `rt_alloc_addr`, so releasing it
+		// while any of them still runs would be a use-after-free.
+		for ix2 in 0..threads_created {
+			unsafe {
+				let w = &*worker_array_start.add(ix2);
+				let _ = libc::pthread_join(w.execution_thread, null_mut());
+			}
 		}
 		unsafe { libc::free(rt_alloc_addr) };
 		return Err(RtCreationFailure::CouldntCreateThreads);
@@ -346,9 +380,9 @@ impl Shared {
 #[repr(C)]
 #[repr(align(64))]
 struct Worker {
-	shared_data: *mut Shared,
-	thread: libc::pthread_t,
-	core_ix: usize,
+	common_data: *mut Shared,
+	execution_thread: libc::pthread_t,
+	core_pin_ix: usize,
 	init_code: AtomicU32,
 	msg_sink: MsgSink,
 	task_set: TaskSet,
@@ -385,9 +419,9 @@ impl Worker {
 
 		unsafe {
 			ptr.write(Worker {
-				shared_data: shared,
-				thread: null_mut(),
-				core_ix,
+				common_data: shared,
+				execution_thread: null_mut(),
+				core_pin_ix: core_ix,
 				init_code: AtomicU32::new(WorkerInitCode::Uninit as _),
 				msg_sink: MsgSink::mk_empty(wake_fd),
 				task_set: TaskSet::mk_empty(),
@@ -401,11 +435,11 @@ impl Worker {
 		};
 		fence(Ordering::SeqCst);
 		let mut thread = MaybeUninit::<libc::pthread_t>::uninit();
-		let mut attrs = MaybeUninit::<libc::pthread_attr_t>::zeroed();
+		let mut attrs = MaybeUninit::<libc::pthread_attr_t>::uninit();
 		unsafe {
 			let _ = libc::pthread_attr_init(attrs.as_mut_ptr());
-			let ss = 1 * 1024 * 1024;
-			libc::pthread_attr_setstacksize(attrs.as_mut_ptr(), ss);
+			let stack_size = 1 * 1024 * 1024;
+			libc::pthread_attr_setstacksize(attrs.as_mut_ptr(), stack_size);
 			let rc = libc::pthread_create(
 				thread.as_mut_ptr(),
 				attrs.as_ptr(),
@@ -418,7 +452,7 @@ impl Worker {
 			}
 		}
 		let thread = unsafe { thread.assume_init() };
-		unsafe { (&mut *ptr).thread = thread };
+		unsafe { (&mut *ptr).execution_thread = thread };
 
 		return Ok(());
 	}
@@ -457,13 +491,14 @@ impl Worker {
 		}
 	}
 	fn get_root_allocator_ref(&self) -> &RootAllocator {
-		unsafe { &(&*self.shared_data).root_allocator }
+		unsafe { &(&*self.common_data).root_allocator }
 	}
 	fn try_find_spare_page(&self) -> Option<*mut TaskPage> {
 		// lets check if we've recieved memory from some other worker
 		if let Some(mem) = self.msg_sink.try_recieve_mem() {
 			self.free_pages.put(mem);
 		}
+		
 		// then we check our free pages
 		let val = self.free_pages.try_get().map(|(ptr, detach)| {
 			detach();
@@ -474,15 +509,22 @@ impl Worker {
 		}
 
 		// and lastly, the root allocator
-		let val = try_get_block(self.get_root_allocator_ref());
-		if val.is_some() {
-			return val.map(|v| v.cast());
+		match self.get_root_allocator_ref().try_get_block() {
+			BlockRequest::Got(ptr) => return Some(ptr.as_ptr().cast()),
+			// Transient: a refill is in flight or the system is momentarily out of
+			// memory. The caller will fall back to begging peers and try us again.
+			BlockRequest::Retry => return None,
+			// Terminal: the configured quota is spent, so the root allocator can never
+			// satisfy us again. Peers may still have free pages, so ask them -- but stop
+			// treating this as a transient miss.
+			BlockRequest::Capped => {
+				cold_path();
+				return None;
+			}
 		}
-
-		return None;
 	}
 	fn broadcast_need_memory(&self) {
-		let workers = unsafe { (&*self.shared_data).workers_slice() };
+		let workers = unsafe { (&*self.common_data).workers_slice() };
 		'this: for other_worker in workers {
 			if (self as *const Worker).addr() == (&raw const *other_worker).addr() {
 				// dont send this msg to self
@@ -506,7 +548,7 @@ extern "C" fn worker_start_fun(data: *mut libc::c_void) -> *mut libc::c_void {
 	let ptr = data.cast::<Worker>();
 	let worker_ref = unsafe { &mut *ptr };
 	let mut sc = WorkerInitCode::Ok;
-	match bind_to_core(worker_ref.core_ix) {
+	match bind_to_core(worker_ref.core_pin_ix) {
 		Ok(_) => (),
 		Err(_) => {
 			sc = WorkerInitCode::CantBindToCore;
@@ -585,6 +627,22 @@ enum MsgType {
 	NeedMem,
 }
 
+impl MsgType {
+	/// Decodes the tag packed into a message pointer's low bits.
+	///
+	/// Only 3 of the 8 representable patterns are valid, so this returns `Option`
+	/// rather than transmuting -- `MsgSink::TERMINATED` is `usize::MAX`, whose low bits
+	/// are `0b111`, and materialising that as a `MsgType` would be instant UB.
+	fn from_bits(bits: usize) -> Option<Self> {
+		match bits & 0b111 {
+			0 => Some(MsgType::TaskFromThread),
+			1 => Some(MsgType::PageWithTasks),
+			2 => Some(MsgType::NeedMem),
+			_ => None,
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 struct MsgItem(usize);
 impl MsgItem {
@@ -597,20 +655,31 @@ impl MsgItem {
 		let addr = addr | item_type as usize;
 		return Self(addr);
 	}
-	fn unpack(self) -> (*mut (), MsgType) {
+	/// Splits a message back into its pointer and tag.
+	///
+	/// Returns `None` for bit patterns that are not a real message -- notably
+	/// `MsgSink::TERMINATED`, which is not a pointer at all.
+	fn unpack(self) -> Option<(*mut (), MsgType)> {
 		let dt = self.0;
+		let ty = MsgType::from_bits(dt)?;
 		let ptr = (dt & !0b111) as *mut ();
-		let ty = unsafe { transmute::<_, MsgType>((dt as u8) & 0b111) };
-		return (ptr, ty);
+		return Some((ptr, ty));
 	}
 }
 impl Debug for MsgItem {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		let (ptr, ty) = self.unpack();
-		f.debug_struct("MsgItem")
-			.field("ptr", &ptr)
-			.field("type", &ty)
-			.finish()
+		match self.unpack() {
+			Some((ptr, ty)) => f
+				.debug_struct("MsgItem")
+				.field("ptr", &ptr)
+				.field("type", &ty)
+				.finish(),
+			None => f
+				.debug_struct("MsgItem")
+				.field("raw", &self.0)
+				.field("type", &"<not a message>")
+				.finish(),
+		}
 	}
 }
 #[repr(align(64))]
@@ -747,13 +816,16 @@ fn futex_wake(addr: *const ()) {
 struct Cell(#[allow(dead_code)] [u8; 64]);
 static_assert!(@ size_of::<Cell>() == 64);
 
+// A task page is one block from the root allocator. `repr(align)` needs a literal, so the
+// 4096 cannot be written in terms of BLOCK_SIZE -- the static_asserts keep them in step.
 #[repr(C)]
 #[repr(align(4096))]
 struct TaskPage {
 	metadata: TaskPageMetadata,
 	cells: MaybeUninit<[Cell;63]>,
 }
-static_assert!(@ size_of::<TaskPage>() == 4096);
+static_assert!(@ size_of::<TaskPage>() == BLOCK_SIZE, "TaskPage must be exactly one block");
+static_assert!(@ align_of::<TaskPage>() == BLOCK_SIZE, "TaskPage must be block-aligned");
 
 #[repr(C)]
 #[repr(align(64))]
@@ -1022,54 +1094,32 @@ impl TaskSet {
 	}
 }
 
+/// Yields every runnable task in a single page.
+///
+/// Runnable means present in `header_index_map` and not currently marked pending -- a
+/// task waiting on I/O is skipped until its completion clears the pending bit.
 fn iter_of_task_page(page_ptr: *mut TaskPage) -> impl Iterator<Item = TaskRef> {
 	core::iter::from_coroutine(#[coroutine] move || {
-		let current_block = page_ptr;
+		// One page, so no chain walk here. (There used to be an outer `loop` around this
+		// that could never iterate -- it never advanced the block pointer -- left over
+		// from a version that walked the whole page list.)
+		let current_metadata = unsafe { &(&*page_ptr).metadata };
+		let mut hix_map =
+			current_metadata.header_index_map & !current_metadata.pending_map.load(Ordering::Acquire);
 		loop {
-			let current_metadata = unsafe { &(&*current_block).metadata };
-			let mut hix_map = current_metadata.header_index_map & !current_metadata.pending_map.load(Ordering::Acquire);
-			loop {
-				let entire_page_empty = hix_map == 0;
-				if entire_page_empty {
-					return;
-				}
-				let index = hix_map.trailing_zeros() as u64;
-				let ptr = current_block
-					.map_addr(|addr| addr + (size_of::<Cell>() * index as usize))
-					.cast();
-				yield TaskRef(ptr);
-				hix_map ^= 1u64 << index;
+			let entire_page_empty = hix_map == 0;
+			if entire_page_empty {
+				return;
 			}
+			let index = hix_map.trailing_zeros() as u64;
+			let ptr = page_ptr
+				.map_addr(|addr| addr + (size_of::<Cell>() * index as usize))
+				.cast();
+			yield TaskRef(ptr);
+			hix_map ^= 1u64 << index;
 		}
 	})
 }
-
-// fn iter_of_task_set(task_set: &TaskSet) -> impl Iterator<Item = TaskRef> {
-// 	let ptr = task_set.inner().first_block;
-// 	core::iter::from_coroutine(#[coroutine] move || {
-// 		let mut current_block = ptr;
-// 		'page_walk:loop {
-// 			if current_block.is_null() { return }
-// 			let current_metadata = unsafe { &(&*current_block).metadata };
-// 			let mut hix_map = current_metadata.header_index_map;
-// 			loop {
-// 				let entire_page_empty = hix_map == 0;
-// 				if entire_page_empty {
-// 					// switch to next block
-// 					let next_page = current_metadata.next_block;
-// 					current_block = next_page;
-// 					continue 'page_walk;
-// 				}
-// 				let index = hix_map.trailing_zeros() as u64;
-// 				let ptr = current_block
-// 					.map_addr(|addr| addr + (size_of::<Cell>() * index as usize))
-// 					.cast();
-// 				yield TaskRef(ptr);
-// 				hix_map ^= 1u64 << index;
-// 			}
-// 		}
-// 	})
-// }
 
 fn find_best_fit(mut spans: impl Iterator<Item = Span>, size: u32) -> Option<Span> {
 	let required_span = (size + 63) / 64;
@@ -1166,8 +1216,10 @@ impl TaskRef {
 		return ptr;
 	}
 	fn get_containing_page_ptr(&self) -> *mut TaskPageMetadata {
+		// Tasks live inside a block-sized, block-aligned TaskPage, so masking off the low
+		// block bits lands on its metadata header.
 		let page_start_addr = self.0
-			.map_addr(|addr| addr & !((1 << 12) - 1))
+			.map_addr(|addr| addr & !(BLOCK_SIZE - 1))
 			.cast::<TaskPageMetadata>();
 		page_start_addr
 	}
@@ -1176,10 +1228,43 @@ impl TaskRef {
 	}
 }
 
+/// Shared state for one in-flight io_uring operation.
+///
+/// `result` is written by whichever worker owns the ring that produced the completion
+/// (`process_uring_completions`) and read by whichever worker currently owns the task's
+/// page (`UringOp::poll`). Pages migrate between workers via `try_share_work` and
+/// `MsgType::PageWithTasks`, so writer and reader are genuinely different threads --
+/// which is why this is atomic and not a `Cell`.
 struct IoState {
-	result: core::cell::Cell<Option<i32>>,
+	result: AtomicI64,
 	page_ptr: *mut TaskPageMetadata,
 	index: usize,
+}
+
+impl IoState {
+	/// Sentinel for "the kernel has not reported a result yet". Distinct from every
+	/// `i32`, so any real completion value is unambiguous.
+	const PENDING: i64 = i64::MIN;
+
+	const fn new() -> Self {
+		Self {
+			result: AtomicI64::new(Self::PENDING),
+			page_ptr: null_mut(),
+			index: 0,
+		}
+	}
+
+	fn get_result(&self) -> Option<i32> {
+		let raw = self.result.load(Ordering::Acquire);
+		if raw == Self::PENDING {
+			return None;
+		}
+		return Some(raw as i32);
+	}
+
+	fn set_result(&self, res: i32) {
+		self.result.store(res as i64, Ordering::Release);
+	}
 }
 
 fn process_uring_completions(worker: &Worker) -> bool {
@@ -1207,8 +1292,8 @@ fn process_uring_completions(worker: &Worker) -> bool {
 			let io_state_ptr = user_data as *mut IoState;
 			unsafe {
 				// Store the result of the completed read/write/accept operation
-				(*io_state_ptr).result.set(Some(completion.result));
-				
+				(*io_state_ptr).set_result(completion.result);
+
 				// Wake the task directly using its page_ptr and index
 				let page_ptr = (*io_state_ptr).page_ptr;
 				let index = (*io_state_ptr).index;
@@ -1291,7 +1376,7 @@ fn update_weight(worker_ptr: *mut Worker) {
 }
 
 fn resolve_case_of_no_work(worker: &Worker) -> bool {
-	let shared = unsafe { &*worker.shared_data };
+	let shared = unsafe { &*worker.common_data };
 	let no_external_refs = shared.ref_count.load(Ordering::Relaxed) == 0;
 	if no_external_refs {
 		// there are no external users of the runtime
@@ -1318,7 +1403,12 @@ fn handle_any_incoming_messages(worker: &Worker) -> bool {
 	let Some(msg) = worker.msg_sink.peek() else {
 		return false;
 	};
-	let (ptr, ty) = msg.unpack();
+	// A sink that has been closed holds TERMINATED, which is not a message. Nothing
+	// should reach here in that state, but decode defensively rather than transmuting an
+	// invalid discriminant.
+	let Some((ptr, ty)) = msg.unpack() else {
+		return false;
+	};
 	match ty {
 		MsgType::TaskFromThread => {
 			// external thread (not a worker!) sent us a task!
@@ -1363,7 +1453,7 @@ fn try_share_work(worker_ptr: *mut Worker) {
 	let worker = unsafe { Pin::new_unchecked(&mut *worker_ptr) };
 	let task_set = &worker.task_set;
 	let this_weight = worker.work_set_weight.load(Ordering::Relaxed);
-	let shared = unsafe { &*worker.shared_data };
+	let shared = unsafe { &*worker.common_data };
 	let workers = shared.workers_slice();
 	let mut orphan_page = None;
 	for another_worker in workers {
@@ -1421,9 +1511,9 @@ fn poll_task_page(task_page: *mut TaskPage, fut_ctx: &mut Context) -> bool {
 fn poll_single_task(task: TaskRef, fut_ctx: &mut Context) {
 	let TaskRef(task_ptr) = task;
 	
-	// 1. Calculate the base page metadata address and task slot index within the 4KB page
+	// 1. Calculate the base page metadata address and task slot index within the page
 	let page_mtd_ptr = task_ptr
-		.map_addr(|addr| addr & !((1 << 12) - 1))
+		.map_addr(|addr| addr & !(BLOCK_SIZE - 1))
 		.cast::<TaskPageMetadata>();
 	let index = ((task_ptr as usize) - (page_mtd_ptr as usize)) / 64;
 	let bit = 1u64 << index;
@@ -1669,22 +1759,59 @@ pub fn launch_deferred<F, R>(task: F) -> impl Future<Output = AsyncBox<R>>
 
 use std::os::fd::RawFd;
 
-pub struct UringReadFuture {
-	fd: RawFd,
-	buf: *mut u8,
-	len: usize,
+/// The per-operation half of an io_uring future: everything that differs between a
+/// read, a write and an accept. `UringOp` supplies the rest -- submission, the result
+/// slot, waker plumbing -- once, for all of them.
+pub trait IoOp {
+	/// What a successful completion means for this operation.
+	type Output;
+
+	/// Builds the SQE for this operation.
+	///
+	/// # Safety
+	///
+	/// `user_data` must be the address of the `IoState` belonging to the same
+	/// `UringOp`, and any buffer this operation references must stay valid until a
+	/// matching completion has been consumed.
+	unsafe fn build_sqe(&mut self, user_data: u64) -> crate::uring::Sqe;
+
+	/// Interprets a non-negative completion result.
+	fn map_ok(res: i32) -> Self::Output;
+}
+
+/// A pending io_uring operation.
+///
+/// # Contract
+///
+/// Once polled, this future **must be awaited to completion**. The SQE handed to the
+/// kernel carries an interior pointer to `state`, which lives in the task frame; if the
+/// future is dropped while an operation is still in flight, that frame can be reclaimed
+/// and reused before the kernel writes to it. Dropping in that state aborts the process
+/// rather than corrupting memory -- see the `Drop` impl.
+pub struct UringOp<O: IoOp> {
+	op: O,
 	submitted: bool,
 	state: IoState,
 }
 
-impl Future for UringReadFuture {
-	type Output = Result<usize, i32>;
+impl<O: IoOp> UringOp<O> {
+	const fn new(op: O) -> Self {
+		Self {
+			op,
+			submitted: false,
+			state: IoState::new(),
+		}
+	}
+}
+
+impl<O: IoOp> Future for UringOp<O> {
+	type Output = Result<O::Output, i32>;
 	fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = unsafe { self.get_unchecked_mut() };
 		// 1. Check if the operation has already completed by inspecting the result slot
-		if let Some(res) = this.state.result.get() {
+		if let Some(res) = this.state.get_result() {
 			if res >= 0 {
-				return Poll::Ready(Ok(res as usize));
+				return Poll::Ready(Ok(O::map_ok(res)));
 			} else {
 				return Poll::Ready(Err(-res));
 			}
@@ -1695,18 +1822,9 @@ impl Future for UringReadFuture {
 			let task = worker.current_task.get().expect("No active task in worker context");
 			this.state.page_ptr = task.get_containing_page_ptr();
 			this.state.index = task.get_index();
-			let state_raw_ptr = &this.state as *const IoState as *mut IoState;
-			
-			// Build the read SQE with user_data pointing to our IoState block
-			let sqe = unsafe {
-				crate::uring::Sqe::read(
-					this.fd,
-					this.buf,
-					this.len,
-					0,
-					state_raw_ptr as u64,
-				)
-			};
+			// user_data lets process_uring_completions find this op's result slot again.
+			let user_data = &raw const this.state as u64;
+			let sqe = unsafe { this.op.build_sqe(user_data) };
 			// Push the SQE to the worker's io_uring ring
 			if unsafe { &mut *worker.ring.get() }.try_enqueue_item(sqe).is_ok() {
 				this.submitted = true;
@@ -1719,197 +1837,201 @@ impl Future for UringReadFuture {
 	}
 }
 
-pub fn async_read(fd: RawFd, buf: *mut u8, len: usize) -> UringReadFuture {
-	UringReadFuture {
-		fd,
-		buf,
-		len,
-		submitted: false,
-		state: IoState {
-			result: core::cell::Cell::new(None),
-			page_ptr: null_mut(),
-			index: 0,
-		},
+impl<O: IoOp> Drop for UringOp<O> {
+	fn drop(&mut self) {
+		// Rust has no way to forbid a drop, so enforce the await-to-completion contract
+		// the only way available: turn a violation into a deterministic abort here,
+		// instead of memory corruption later when the kernel writes into a task slot
+		// that has since been reclaimed and handed to a different task.
+		let in_flight = self.submitted && self.state.get_result().is_none();
+		if unlikely(in_flight) {
+			cold_path();
+			eprintln!(
+				"blimp_rt: a UringOp was dropped with an operation still in flight.\n\
+				 These futures must be awaited to completion -- the kernel holds a pointer \
+				 into the task frame until the operation completes.\n\
+				 Aborting rather than allowing the kernel to write into reclaimed memory."
+			);
+			std::process::abort();
+		}
 	}
 }
 
-pub struct UringWriteFuture {
+pub struct ReadOp {
+	fd: RawFd,
+	buf: *mut u8,
+	len: usize,
+}
+impl IoOp for ReadOp {
+	type Output = usize;
+	unsafe fn build_sqe(&mut self, user_data: u64) -> crate::uring::Sqe {
+		unsafe { crate::uring::Sqe::read(self.fd, self.buf, self.len, 0, user_data) }
+	}
+	fn map_ok(res: i32) -> usize {
+		res as usize
+	}
+}
+
+pub struct WriteOp {
 	fd: RawFd,
 	buf: *const u8,
 	len: usize,
-	submitted: bool,
-	state: IoState,
 }
-
-impl Future for UringWriteFuture {
-	type Output = Result<usize, i32>;
-	fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-		let this = unsafe { self.get_unchecked_mut() };
-		if let Some(res) = this.state.result.get() {
-			if res >= 0 {
-				return Poll::Ready(Ok(res as usize));
-			} else {
-				return Poll::Ready(Err(-res));
-			}
-		}
-		if !this.submitted {
-			let worker = ctx.ext().downcast_mut::<Worker>().expect("Worker not found");
-			let task = worker.current_task.get().expect("No active task in worker context");
-			this.state.page_ptr = task.get_containing_page_ptr();
-			this.state.index = task.get_index();
-			let state_raw_ptr = &this.state as *const IoState as *mut IoState;
-			let sqe = unsafe {
-				crate::uring::Sqe::write(
-					this.fd,
-					this.buf,
-					this.len,
-					0,
-					state_raw_ptr as u64,
-				)
-			};
-			if unsafe { &mut *worker.ring.get() }.try_enqueue_item(sqe).is_ok() {
-				this.submitted = true;
-			} else {
-				worker.wake_current_task();
-			}
-		}
-		Poll::Pending
+impl IoOp for WriteOp {
+	type Output = usize;
+	unsafe fn build_sqe(&mut self, user_data: u64) -> crate::uring::Sqe {
+		unsafe { crate::uring::Sqe::write(self.fd, self.buf, self.len, 0, user_data) }
+	}
+	fn map_ok(res: i32) -> usize {
+		res as usize
 	}
 }
 
-pub fn async_write(fd: RawFd, buf: *const u8, len: usize) -> UringWriteFuture {
-	UringWriteFuture {
-		fd,
-		buf,
-		len,
-		submitted: false,
-		state: IoState {
-			result: core::cell::Cell::new(None),
-			page_ptr: null_mut(),
-			index: 0,
-		},
-	}
-}
-
-pub struct UringAcceptFuture {
+pub struct AcceptOp {
 	fd: RawFd,
-	submitted: bool,
 	addr: libc::sockaddr,
 	addrlen: libc::socklen_t,
-	state: IoState,
 }
-
-impl Future for UringAcceptFuture {
-	type Output = Result<RawFd, i32>;
-	fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-		let this = unsafe { self.get_unchecked_mut() };
-		if let Some(res) = this.state.result.get() {
-			if res >= 0 {
-				return Poll::Ready(Ok(res as RawFd));
-			} else {
-				return Poll::Ready(Err(-res));
-			}
+impl IoOp for AcceptOp {
+	type Output = RawFd;
+	unsafe fn build_sqe(&mut self, user_data: u64) -> crate::uring::Sqe {
+		self.addrlen = size_of::<libc::sockaddr>() as libc::socklen_t;
+		unsafe {
+			crate::uring::Sqe::accept(
+				self.fd,
+				&raw mut self.addr,
+				&raw mut self.addrlen,
+				0,
+				user_data,
+			)
 		}
-		if !this.submitted {
-			let worker = ctx.ext().downcast_mut::<Worker>().expect("Worker not found");
-			let task = worker.current_task.get().expect("No active task in worker context");
-			this.state.page_ptr = task.get_containing_page_ptr();
-			this.state.index = task.get_index();
-			let state_raw_ptr = &this.state as *const IoState as *mut IoState;
-			this.addrlen = size_of::<libc::sockaddr>() as libc::socklen_t;
-			let sqe = unsafe {
-				crate::uring::Sqe::accept(
-					this.fd,
-					&mut this.addr as *mut libc::sockaddr,
-					&mut this.addrlen as *mut libc::socklen_t,
-					0,
-					state_raw_ptr as u64,
-				)
-			};
-			if unsafe { &mut *worker.ring.get() }.try_enqueue_item(sqe).is_ok() {
-				this.submitted = true;
-			} else {
-				worker.wake_current_task();
-			}
-		}
-		Poll::Pending
+	}
+	fn map_ok(res: i32) -> RawFd {
+		res as RawFd
 	}
 }
 
+pub type UringReadFuture = UringOp<ReadOp>;
+pub type UringWriteFuture = UringOp<WriteOp>;
+pub type UringAcceptFuture = UringOp<AcceptOp>;
+
+/// Reads up to `len` bytes from `fd` into `buf`.
+///
+/// `buf` must point to at least `len` writable bytes that stay valid and otherwise
+/// untouched until the returned future resolves -- the kernel writes into it
+/// asynchronously. The future must be awaited to completion; dropping it with the
+/// operation still in flight aborts the process.
+pub fn async_read(fd: RawFd, buf: *mut u8, len: usize) -> UringReadFuture {
+	UringOp::new(ReadOp { fd, buf, len })
+}
+
+/// Writes up to `len` bytes from `buf` to `fd`.
+///
+/// `buf` must point to at least `len` readable bytes that stay valid and unmodified
+/// until the returned future resolves -- the kernel reads from it asynchronously. The
+/// future must be awaited to completion; dropping it with the operation still in flight
+/// aborts the process.
+pub fn async_write(fd: RawFd, buf: *const u8, len: usize) -> UringWriteFuture {
+	UringOp::new(WriteOp { fd, buf, len })
+}
+
+/// Accepts a pending connection on the listening socket `fd`.
+///
+/// The future must be awaited to completion; dropping it with the operation still in
+/// flight aborts the process.
 pub fn async_accept(fd: RawFd) -> UringAcceptFuture {
-	UringAcceptFuture {
+	UringOp::new(AcceptOp {
 		fd,
-		submitted: false,
 		addr: unsafe { core::mem::zeroed() },
 		addrlen: 0,
-		state: IoState {
-			result: core::cell::Cell::new(None),
-			page_ptr: null_mut(),
-			index: 0,
-		},
-	}
+	})
 }
 
-#[test]
-fn basic() {
-	static SH_VAL: AtomicU32 = AtomicU32::new(0);
-	const MAX: u32 = 1024 * 1024 * 8;
-	let conf = RtConfig::mk_for_machine_with_abundant_resources();
-	// let conf = RtConfig {
-	// 	thread_limit: ThreadLimit::Unbounded,
-	// 	memory_consumption_mode: MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(1))
-	// };
-	let rt = mk_configured_runtime(conf).unwrap();
-	async fn _test() {
-		for _ in 0..MAX {
-			launch_detached(async {
-				let _v = SH_VAL.fetch_add(1, Ordering::Relaxed);
-				// println!("{}", _v);
-			})
-			.await;
-		}
-	}
-	rt.run_to_completion(_test());
-	drop(rt);
-	let val = loop {
-		let val = SH_VAL.load(Ordering::Relaxed);
-		if val == MAX {
-			break val;
-		}
-	};
-	assert!(val == MAX);
-	println!("{}", val);
-}
+#[cfg(test)]
+mod tests {
+	use super::*;
 
-#[test]
-fn test_async_box() {
-	// let conf = RtConfig::mk_for_machine_with_abundant_resources();
-	let conf = RtConfig {
-		thread_limit: ThreadLimit::Unbounded,
-		memory_consumption_mode: MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(1)),
-	};
-	let rt = mk_configured_runtime(conf).unwrap();
-	async fn _test() {
-		let mut items = Vec::new();
-		let limit = 1024usize * 1024;
-		for i in 0..limit {
-			let bx = launch_deferred(async move {
-				return i;
-			})
-			.await;
-			items.push(bx);
-		}
-		let mut items2 = Vec::new();
-		for i in items {
-			let val = i.await_materialisation().await;
-			items2.push(val);
-		}
-		items2.sort();
-		for i in 0..limit {
-			let item = items2[i];
-			assert!(item == i);
-		}
+	/// The quota is a count of hyperblocks, so every limit must divide by the hyperblock
+	/// size. Dividing by 1 MiB while allocating 2 MiB blocks admitted twice the memory
+	/// requested, and the GiB arm additionally overflowed u32 into the "unbounded"
+	/// sentinel.
+	#[test]
+	fn memory_quota_matches_the_request() {
+		let hypers_for = |mode| hyperblock_quota_from(mode) as u64 * HYPERBLOCK_SIZE as u64;
+		let mib = |n| MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(n));
+		let gib = |n| MemoryConsumptionMode::Limited(MemoryConsumptionLimit::GiB(n));
+
+		assert_eq!(hypers_for(mib(512)), 512 * 1024 * 1024, "MiB limit admitted the wrong amount");
+		assert_eq!(hypers_for(gib(1)), 1024 * 1024 * 1024, "GiB limit admitted the wrong amount");
+
+		// A limit below one hyperblock still permits exactly one -- the runtime cannot
+		// start with zero memory -- but must not silently become unbounded.
+		assert_eq!(hyperblock_quota_from(mib(1)), 1);
+
+		// The regression that mattered: GiB(4) is exactly 2^32 bytes, which used to wrap
+		// to 0 and mean "no limit at all".
+		assert_ne!(hyperblock_quota_from(gib(4)), 0, "GiB(4) silently disabled the cap");
+		assert_eq!(hypers_for(gib(4)), 4 * 1024 * 1024 * 1024);
+		assert_eq!(hypers_for(gib(5)), 5 * 1024 * 1024 * 1024);
+
+		// 0 stays reserved for "unbounded".
+		assert_eq!(hyperblock_quota_from(MemoryConsumptionMode::Unbounded), 0);
 	}
-	rt.run_to_completion(_test());
-	drop(rt);
+
+	#[test]
+	fn basic() {
+		static SH_VAL: AtomicU32 = AtomicU32::new(0);
+		const MAX: u32 = 1024 * 1024 * 8;
+		let conf = RtConfig::mk_for_machine_with_abundant_resources();
+		let rt = mk_configured_runtime(conf).unwrap();
+		async fn _test() {
+			for _ in 0..MAX {
+				launch_detached(async {
+					SH_VAL.fetch_add(1, Ordering::Relaxed);
+				})
+				.await;
+			}
+		}
+		rt.run_to_completion(_test());
+		drop(rt);
+		let val = loop {
+			let val = SH_VAL.load(Ordering::Relaxed);
+			if val == MAX {
+				break val;
+			}
+		};
+		assert!(val == MAX);
+	}
+
+	#[test]
+	fn test_async_box() {
+		let conf = RtConfig {
+			thread_limit: ThreadLimit::Unbounded,
+			memory_consumption_mode: MemoryConsumptionMode::Limited(MemoryConsumptionLimit::MiB(1)),
+		};
+		let rt = mk_configured_runtime(conf).unwrap();
+		async fn _test() {
+			let mut items = Vec::new();
+			let limit = 1024usize * 1024;
+			for i in 0..limit {
+				let bx = launch_deferred(async move {
+					return i;
+				})
+				.await;
+				items.push(bx);
+			}
+			let mut items2 = Vec::new();
+			for i in items {
+				let val = i.await_materialisation().await;
+				items2.push(val);
+			}
+			items2.sort();
+			for i in 0..limit {
+				let item = items2[i];
+				assert!(item == i);
+			}
+		}
+		rt.run_to_completion(_test());
+		drop(rt);
+	}
 }
